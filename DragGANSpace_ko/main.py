@@ -1,0 +1,882 @@
+# #### Credits to:
+# - Pan et al. (Drag Your GAN paper: https://vcai.mpi-inf.mpg.de/projects/DragGAN/data/paper.pdf)
+# - Karras et al. (StyleGAN2 model: https://github.com/NVlabs/stylegan2)
+# - Kim Seonghyeon (StyleGAN2 PyTorch implementation: https://github.com/rosinality/stylegan2-pytorch)
+# - Zeqiang Lai (DragGAN implementation: https://github.com/Zeqiang-Lai/DragGAN)
+
+# Pseudo Code (Drag Your GAN)
+
+# 1. Generate latent code z
+
+# 2. Map z to intermediate latent code(s) w (in space W+ (more discriminative))
+
+# 3. Generate feature maps of sixth layer
+
+# 4. Define handle and target points via drag & drop
+
+# 5. Iteratively optimize latent code w with motion supervision and point tracking
+
+# 6. Show edited image
+
+##### Install StyleGAN2 model (prerequisite)
+
+# !git clone https://github.com/rosinality/stylegan2-pytorch.git stylegan2
+# %cd stylegan2
+# !mkdir outputs
+# !pip install ninja huggingface_hub > /dev/null
+# !pip install legacy > /dev/null
+
+#### Define custom StyleGAN2 generator (Step 1-3)
+
+# import os
+# import shutil
+# shutil.rmtree('./stylegan2')
+# # os.chdir('..')
+# # os.getcwd()
+# # os.removedirs('./stylegan2')
+import os
+import joblib  # For loading/saving PCA model
+import numpy as np
+import torch
+from torch.nn.functional import interpolate
+from huggingface_hub import hf_hub_download
+from generate import Generator  # Your existing generator import
+from sklearn.decomposition import PCA
+import joblib
+from matplotlib import pyplot as plt
+from torch.nn.functional import l1_loss, normalize
+import time
+import uuid
+import imageio
+from torch.utils.tensorboard import SummaryWriter
+
+
+# Detect device (CPU or GPU)
+device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+torch.manual_seed(42)
+torch.cuda.manual_seed(42)
+np.random.seed(42)
+
+
+class CustomGenerator(Generator):
+    def __init__(self, size, latent, n_mlp, channel_multiplier=2):
+        super().__init__(size, latent, n_mlp, channel_multiplier=channel_multiplier)
+        self.wlayers = None
+        self.pca_components = None
+        self.pca_mean = None
+        self.n_components = 512
+        self.device = device
+
+
+    def load_pca(self, pca_path='pca_w_plus.pth'):
+        """Load PCA components from a saved file."""
+        if not os.path.exists(pca_path):
+            raise FileNotFoundError(f"PCA file {pca_path} not found.")
+
+        # pca_data = torch.load(pca_path)
+
+        # Load checkpoint with device handling
+        if device.type == 'cuda':
+            pca_data = torch.load(pca_path)
+        else:
+            pca_data = torch.load(pca_path, map_location=torch.device('cpu'))
+
+        self.pca_components = pca_data['components'].to(self.device)
+        self.pca_mean = pca_data['mean'].to(self.device)
+        self.wlayers = pca_data['Wlayers']
+
+    def latent_to_pca(self, latent):
+        """Convert W+ latent to PCA space ensuring gradient preservation"""
+        latent = latent.to(self.device)
+        
+        # incase the sklearn PCA is used (numpy)
+        if isinstance(latent, np.ndarray):
+            latent = torch.from_numpy(latent).float().to(self.device)
+
+        latent_flat = latent.reshape(latent.shape[0], -1)
+        return torch.matmul(latent_flat - self.pca_mean, self.pca_components)
+
+
+    def pca_to_latent(self, latent_reduced):
+        """Ensure gradient-preserving inverse PCA transformation"""
+        latent_reduced = latent_reduced.to(self.device)
+
+        # incase the sklearn PCA is used (numpy)
+        if isinstance(latent_reduced, np.ndarray):
+            latent_reduced = torch.from_numpy(latent_reduced).float().to(self.device)
+        
+        latent_full = torch.matmul(latent_reduced, self.pca_components.T) + self.pca_mean #.to(self.device)
+        return latent_full.reshape(1, self.wlayers, 512)
+
+
+    def prepare(
+        self,
+        styles,
+        inject_index=None,
+        truncation=1,
+        truncation_latent=None,
+        input_is_latent=False,
+        noise=None,
+        randomize_noise=True,
+    ):
+        """
+        Prepare latent vectors and noise for generation from input styles.
+
+        Args:
+            styles (List[Tensor]): Input style vectors (typically z or w).
+            inject_index (int, optional): Determines where to inject new latent codes 
+                (in case of style mixing). Defaults to using all layers.
+            truncation (float, optional): Truncation trick factor. Controls style variation.
+            truncation_latent (Tensor, optional): Latent vector for truncation trick.
+            input_is_latent (bool, optional): Whether the input is already in W+ space.
+            noise (List[Tensor], optional): Predefined noise tensors for each layer. 
+                Defaults to None, meaning noise will be generated.
+            randomize_noise (bool, optional): Whether to randomize noise. Defaults to True.
+
+        Returns:
+            tuple: Latent vectors (W+) and noise for each layer.
+        """
+        # Convert styles (z) to latent code (w) if necessary
+        if not input_is_latent:
+            styles = [self.style(s) for s in styles]
+
+        # Define the inject index (default is all layers if not provided)
+        if inject_index is None:
+            inject_index = self.n_latent
+
+        # Create W+ by repeating the latent code for the required number of layers
+        if not input_is_latent:
+            latent = styles[0].unsqueeze(1).repeat(1, inject_index, 1)
+        else:
+            latent = styles
+
+        # Apply truncation trick if needed (truncation < 1 means reduced style variation) - NOT APPLIED
+        if truncation < 1 and truncation_latent is not None:
+            latent = truncation_latent + truncation * (latent - truncation_latent)
+
+        # Noise handling: either randomize or use predefined noise
+        if noise is None:
+            if randomize_noise:
+                noise = [None] * self.num_layers  # Placeholder for random noise generation
+            else:
+                noise = [
+                    getattr(self.noises, f"noise_{i}") for i in range(self.num_layers)
+                ]
+
+        return latent, noise
+
+
+    def generate(
+        self,
+        latent,
+        noise,
+        return_features=True,
+        #pca_reduce=False
+    ):
+        """
+        Generate images from latent vectors with optional feature map return.
+
+        Args:
+            latent (Tensor): Input latent vectors (W+ space) of shape [batch_size, layers, latent_dim].
+            noise (list): List of noise tensors, one for each layer, or None for random noise.
+            return_features (bool, optional): Whether to return intermediate feature maps. Defaults to True.
+
+        Returns:
+            Union[Tensor, Tuple[Tensor, Tensor]]: 
+                - Generated image (Tensor) if return_features=False.
+                - Tuple of (generated_image, feature_maps) if return_features=True.
+        """
+        # Ensure latent is on the correct device
+        latent = latent.to(self.device)
+
+        # # Optional PCA reduction for layers 1-12 (NOT USED?)
+        # if pca_reduce and self.pca_components is not None:
+        #     # Split latent into trainable and fixed parts
+        #     latent_trainable = latent[:, :12, :]
+        #     latent_fixed = latent[:, 12:, :]
+
+        #     # Apply PCA reduction and reconstruction
+        #     latent_reduced = self.latent_to_pca(latent_trainable)
+        #     latent_trainable = self.pca_to_latent(latent_reduced)
+
+        #     # Recombine latent vectors
+        #     latent = torch.cat([latent_trainable, latent_fixed], dim=1)
+
+        # Initial processing (input convolution)s
+        out = self.input(latent)
+        out = self.conv1(out, latent[:, 0], noise=noise[0])
+        skip = self.to_rgb1(out, latent[:, 1])
+
+        # Store intermediate feature maps
+        feature_maps = None
+        i = 1
+
+        for conv1, conv2, noise1, noise2, to_rgb in zip(
+            self.convs[::2], self.convs[1::2],
+            noise[1::2], noise[2::2], self.to_rgbs
+        ):
+            out = conv1(out, latent[:, i], noise=noise1)
+            out = conv2(out, latent[:, i + 1], noise=noise2)
+            skip = to_rgb(out, latent[:, i + 2], skip)
+
+            # Store feature maps at 256x256 resolution
+            if return_features and out.shape[-1] == 256:
+                feature_maps = out.clone()
+            i += 2
+
+        # final image
+        image = skip
+
+        # resize feature maps to match the image size (if requested)
+        if return_features and feature_maps is not None:
+            feature_maps = interpolate(
+                feature_maps,
+                size=image.shape[-2:], # match output size
+                mode='bilinear',
+                align_corners=False
+            )
+            return image, feature_maps
+
+        return image
+
+
+def get_stylegan2_generator(size=1024, channel_multiplier=2, latent=512, n_mlp=8, ckpt_file_name="stylegan2-ffhq-config-f.pt"):
+    g_ema = CustomGenerator(size, latent, n_mlp, channel_multiplier=channel_multiplier)
+    hf_hub_download(repo_id="aaronb/StyleGAN2", filename=ckpt_file_name, local_dir=".")
+    
+    # Load checkpoint with device handling
+    if device.type == 'cuda':
+        checkpoint = torch.load(f"./{ckpt_file_name}")
+    else:
+        checkpoint = torch.load(f"./{ckpt_file_name}", map_location=torch.device('cpu'))
+
+    # checkpoint = torch.load(f"./{ckpt_file_name}")
+    g_ema.load_state_dict(checkpoint["g_ema"], strict=False)
+    g_ema.requires_grad_(False)
+    g_ema.eval()
+    return g_ema
+
+
+def to_image(tensor):
+    tensor = tensor.squeeze(0).permute(1, 2, 0)
+    arr = tensor.detach().cpu().numpy()
+    arr = (arr - arr.min()) / (arr.max() - arr.min())
+    arr = arr * 255
+    return arr.astype('uint8')
+
+
+def add_points_to_image(image, points, type="handle", size=10, color_handle=[255, 0, 0], color_target=[0, 0, 255]):
+    # Set color based on point type
+    if type == "handle":
+        color_value = color_handle  # Red for handle points
+    else:
+        color_value = color_target  # Blue for target points
+
+    h, w = image.shape[:2]
+    for x, y in points:
+        # Ensure the points are within image bounds
+        # if 0 <= x < w and 0 <= y < h:
+        image[max(0, y - size):min(y + size, h - 1),
+                max(0, x - size):min(x + size, w - 1), :] = color_value
+
+
+def create_fit_save_pca(g_ema, W_layers=12, n_samples=1000, n_components=100, pca_file='pca_w_plus.pth'):
+    w_vectors = []
+    for _ in range(n_samples):
+        z = torch.randn(1, 512).to(device)
+        latent, _ = g_ema.prepare(styles=[z])
+        w_vectors.append(latent[:, :W_layers, :].detach())
+
+    # Stack into a tensor and reshape to [N, 12*512]
+    w_vectors = torch.cat(w_vectors, dim=0)
+    w_vectors_flattened = w_vectors.view(n_samples, -1)
+
+    w_plus_mean = torch.mean(w_vectors_flattened, dim=0)
+    w_plus_centered = w_vectors_flattened - w_plus_mean
+
+    # Perform PCA using torch.pca_lowrank
+    U, S, V = torch.pca_lowrank(w_plus_centered, q=n_components)
+
+    # Save the PCA components (V) for use later
+    torch.save({'components': V[:, :n_components], 'mean': w_plus_mean, 'Wlayers': W_layers}, pca_file)
+    print(f"PCA saved to {pca_file}")
+
+
+def manipulate_latent_with_pca(generator, pca_file=None, layer_component_strengths=None, W_layers_u=12, z_samples=1, latent=None):
+    """
+    Manipulate latent vectors in PCA space across multiple layers and components.
+
+    """
+    
+    # Load PCA components into the generator if not already loaded
+    if generator.pca_components is None and pca_file is not None:
+        generator.load_pca(pca_file)
+
+    # Ensure PCA components are available
+    if generator.pca_components is None:
+        raise ValueError("PCA components not loaded. Please provide a valid pca_file or load PCA components first.")
+    
+    # If no latent vector is provided, generate random ones
+    if latent is None:
+        z = torch.randn(z_samples, 512).to(generator.device)
+        latent, _ = generator.prepare([z])  # Map to W+ space using `prepare` method
+
+    # Slice the required W+ layers for manipulation
+    w_plus = latent[:, :W_layers_u, :].detach()
+
+    # Convert the latent vector to PCA space
+    w_plus_pca = generator.latent_to_pca(w_plus)
+
+    # Apply manipulations based on specified components and strengths for each layer
+    for layer, manipulations in layer_component_strengths.items():
+        for component_idx, strength in manipulations:
+            w_plus_pca[:, component_idx] += strength  # Apply strength to the given component
+
+    # Convert back from PCA space to W+ space
+    manipulated_w_plus = generator.pca_to_latent(w_plus_pca)
+
+    # Recombine with the remaining latent layers (if any)
+    if W_layers_u < latent.shape[1]:
+        manipulated_w_plus = torch.cat([manipulated_w_plus, latent[:, W_layers_u:, :]], dim=1)
+
+    # Generate new images using the manipulated latent vectors
+    noise = [None] * generator.num_layers  # You can handle noise as needed
+    manipulated_images, F = generator.generate(manipulated_w_plus, noise)
+
+    return manipulated_images, latent
+
+
+def get_neighbors(pos_x, pos_y, distance):
+    """
+    Compute all surrounding pixels whose distance is less than the
+    given distance value (r1 and r2 in the paper)
+    """
+    points = []
+    for i in range(pos_x - (distance - 1), pos_x + distance):
+        for j in range(pos_y - (distance - 1), pos_y + distance):
+            points.append(torch.tensor([i, j]).float().to(device))
+    return points
+
+
+def bilinear_interpolate_torch(im, x, y):
+    """
+    bilinear interpolation for non-integer location y,x (or F(q_i + d_i))
+    im : B, C, H, W
+    x : 1, numPOints -- pixel location X float
+    y : 1, numPoints -- pixel location y float
+    """
+    device = im.device
+
+    # Calculate the four surrounding integer points
+    x0 = torch.floor(x).long().to(device)
+    x1 = x0 + 1
+    y0 = torch.floor(y).long().to(device)
+    y1 = y0 + 1
+
+    # Compute interpolation weights
+    wa = ((x1.float() - x) * (y1.float() - y)).to(device)
+    wb = ((x1.float() - x) * (y - y0.float())).to(device)
+    wc = ((x - x0.float()) * (y1.float() - y)).to(device)
+    wd = ((x - x0.float()) * (y - y0.float())).to(device)
+
+    # Ensure the coordinates are within bounds (only 1 if x1 == im.shape[3])
+    x1 = x1 - torch.floor(x1 / im.shape[3]).int().to(device)
+    y1 = y1 - torch.floor(y1 / im.shape[2]).int().to(device)
+
+    # Get the pixel values at the four surrounding points
+    Ia = im[:, :, y0, x0]
+    Ib = im[:, :, y1, x0]
+    Ic = im[:, :, y0, x1]
+    Id = im[:, :, y1, x1]
+
+    return Ia * wa + Ib * wb + Ic * wc + Id * wd
+
+# def bilinear_interpolate_torch(im, x, y):
+#     """
+#     Optimized bilinear interpolation for non-integer location y, x (or F(q_i + d_i)).
+    
+#     Args:
+#         im (Tensor): Feature map of shape (B, C, H, W).
+#         x (Tensor): Tensor of x coordinates (1, numPoints) -- pixel location X (float).
+#         y (Tensor): Tensor of y coordinates (1, numPoints) -- pixel location Y (float).
+        
+#     Returns:
+#         Tensor: Interpolated values at the given locations (B, C, numPoints).
+#     """
+#     B, C, H, W = im.shape
+#     device = im.device
+
+#     # Ensure x and y are within image bounds to avoid indexing errors
+#     x = torch.clamp(x, 0, W - 1)
+#     y = torch.clamp(y, 0, H - 1)
+
+#     # Calculate the four surrounding integer points
+#     x0 = torch.floor(x).long()
+#     y0 = torch.floor(y).long()
+#     x1 = torch.clamp(x0 + 1, max=W - 1)
+#     y1 = torch.clamp(y0 + 1, max=H - 1)
+
+#     # Get pixel values at the four surrounding points
+#     Ia = im[:, :, y0, x0]  # Top-left
+#     Ib = im[:, :, y1, x0]  # Bottom-left
+#     Ic = im[:, :, y0, x1]  # Top-right
+#     Id = im[:, :, y1, x1]  # Bottom-right
+
+#     # Compute interpolation weights
+#     x0 = x0.float()
+#     x1 = x1.float()
+#     y0 = y0.float()
+#     y1 = y1.float()
+
+#     # Weight calculations for bilinear interpolation
+#     wa = (x1 - x) * (y1 - y)
+#     wb = (x1 - x) * (y - y0)
+#     wc = (x - x0) * (y1 - y)
+#     wd = (x - x0) * (y - y0)
+
+#     # Expand dimensions to match tensor sizes for broadcasting
+#     wa = wa.unsqueeze(1)  # Shape: (1, numPoints) -> (1, 1, numPoints)
+#     wb = wb.unsqueeze(1)
+#     wc = wc.unsqueeze(1)
+#     wd = wd.unsqueeze(1)
+
+#     # Perform the interpolation and sum the weighted contributions
+#     interpolated = (Ia * wa) + (Ib * wb) + (Ic * wc) + (Id * wd)
+
+#     return interpolated
+
+
+def motion_supervision_loss(F2, handle_points, target_points, r1, d):
+    """
+    Calculate the motion supervision loss based on the movement from handle points to target points.
+
+    Args:
+        F2 (Tensor): The feature map generated from the current latent code.
+        handle_points (list): List of current handle points.
+        target_points (list): List of corresponding target points.
+        r1 (int): Radius to define the neighborhood for computing loss.
+        d (float): Distance threshold for determining if a point has reached its target.
+
+    Returns:
+        tuple: Total loss and a boolean indicating if all points have reached their targets.
+    """
+    loss = 0
+    # loss = torch.tensor(0.0, device='cuda', requires_grad=True)
+    reached_all_target_points = True
+
+    # Convert handle_points and target_points to tensors
+    ht = torch.stack(handle_points).float().to(device)
+    tt = torch.stack(target_points).float().to(device)
+
+    # Calculate direction vectors for all handle points at once
+    dv = normalize((tt - ht), p=2.0, dim=1)
+
+    # Check if all target points have been reached in a batched manner
+    dist = (tt - ht).abs().sum(dim=1)
+    reached_all_target_points = torch.all(dist <= d)
+
+    # # Get all neighbors for each handle point
+    n_points = [get_neighbors(int(pi[0]), int(pi[1]), r1) for pi in handle_points]
+    # n_points = [get_neighbors(x, y, r1) for x, y in zip(ht[:, 0], ht[:, 1])]
+    # Get all neighbors for each handle point
+
+    # Vectorize the neighbor features extraction and loss calculation
+    for i, (pi, di, neigh) in enumerate(zip(ht, dv, n_points)):
+        # Extract the features for neighbors        
+        n_coords = torch.tensor(torch.stack(neigh, dim=0).squeeze(1), dtype=torch.float32, device=device)
+ 
+        # n_coords = torch.tensor(neigh).float().cuda()  # (n_neighbors, 2)
+        n_coords_x = n_coords[:, 0]
+        n_coords_y = n_coords[:, 1]
+
+        # Get features at the current neighbors
+        f1 = F2[:, :, n_coords_y.long(), n_coords_x.long()].detach()
+
+        # Compute the interpolated feature at the moved neighbor positions
+        moved_coords_x = n_coords_x + di[0]
+        moved_coords_y = n_coords_y + di[1]
+        f2 = bilinear_interpolate_torch(F2, moved_coords_x, moved_coords_y)
+
+        # Calculate L1 loss for all neighbors
+        loss += l1_loss(f2, f1)
+
+    return loss, reached_all_target_points
+
+
+    # loss = 0
+    # reached_all_target_points = True
+
+    # # Loop over handle points and corresponding target points
+    # for i, (pi, ti) in enumerate(zip(handle_points, target_points)):
+    #     # Calculate direction vector di from handle point to target point
+    #     di = normalize((ti - pi).float(), p=2.0, dim=0)
+
+    #     # Check if the target point has been reached (if not, set reached_all_target_points to False)
+    #     print((ti - pi).abs().sum(), d)
+    #     if (ti - pi).abs().sum() > d:
+    #         reached_all_target_points = False
+
+    #     # Loop over neighboring points and compute L1 loss
+    #     for qi in get_neighbors(int(pi[0]), int(pi[1]), r1):
+    #         f1 = F2[:, :, qi[1].int(), qi[0].int()].detach()  # Feature at current handle point neighbor
+    #         # f1 = bilinear_interpolate_torch(F2, qi[0], qi[1]).detach() # Feature at current handle point neighbor
+    #         f2 = bilinear_interpolate_torch(F2, qi[0] + di[0], qi[1] + di[1])  # Feature at moved neighbor
+    #         loss += l1_loss(f2, f1)
+
+    # return loss, reached_all_target_points
+
+
+def update_handle_point(F3, fi, pi, r2):
+    """
+    Updates a single handle point based on the feature map F3.
+    
+    Args:
+        F3 (Tensor): The updated feature map.
+        fi (Tensor): The original feature point.
+        pi (list or Tensor): The current handle point.
+        r2 (int): The radius to search for neighboring points.
+    
+    Returns:
+        tuple: The updated handle point (minx, miny).
+    """
+    min_l1_distance = float('inf')
+    minx = miny = float('inf')
+
+    # Get neighbors for the handle point
+    for qi in get_neighbors(int(pi[0]), int(pi[1]), r2):
+        f3 = F3[:, :, qi[1].int(), qi[0].int()]  # Fetch the feature value at neighbor pixel
+        l1_distance = l1_loss(f3, fi)  # Calculate L1 distance
+
+        if l1_distance < min_l1_distance:
+            min_l1_distance = l1_distance
+            minx, miny = int(qi[0]), int(qi[1])
+
+    return minx, miny
+
+
+def debug_gradients(latent_pca, loss):
+    """Utility function to debug gradient flow"""
+    print(f"Loss value: {loss.item()}")
+    print(f"Requires grad: {latent_pca.requires_grad}")
+    if latent_pca.grad is not None:
+        print(f"Gradient norm: {latent_pca.grad.norm().item()}")
+    else:
+        print("No gradients computed yet")
+
+
+def validate_pca_optimization(latent_pca, iter_num):
+    """Validate PCA optimization state"""
+    assert latent_pca.requires_grad, "PCA latents must require gradients"
+    assert not torch.isnan(latent_pca).any(), f"NaN values in PCA latents at iteration {iter_num}"
+    if latent_pca.grad is not None:
+        assert not torch.isnan(latent_pca.grad).any(), f"NaN gradients at iteration {iter_num}"
+
+# Initialize the TensorBoard SummaryWriter at the start of your script
+log_dir = "./tensorboard_logs"
+os.makedirs(log_dir, exist_ok=True)
+writer = SummaryWriter(log_dir=log_dir)
+
+# Optimize latent code w with motion supervision and point tracking
+def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points, mask=None, max_iters=30, debug=False, pca_reduce=False):
+    """
+    Optimize the latent code using motion supervision and point tracking.
+    """
+    # Parameters (TUNE?)
+    r1, r2, lam, d = 3, 12, 20, 1
+    
+    F0 = F.detach().clone()  # Clone the original feature map
+    P0 = [F0[:, :, hp[1].int(), hp[0].int()] for hp in handle_points]  # Save original feature points
+
+    # Split latent into trainable and untrainable parts
+    latent_trainable = latent[:, :6, :].detach().clone().requires_grad_(True)
+    latent_untrainable = latent[:, 6:, :].detach().clone().requires_grad_(False)
+
+    if pca_reduce:
+        # Convert to PCA space (no gradient calculation during this step)
+        with torch.no_grad():
+            # latent_pca = stylegan2_generator.latent_to_pca(latent_trainable).requires_grad_(True)
+            latent_pca_init = stylegan2_generator.latent_to_pca(latent_trainable)
+            latent_pca = latent_pca_init.clone().detach().requires_grad_(True)
+        assert latent_pca.requires_grad, "PCA latents must require gradients"
+
+        # # Initialize optimizer
+        optimizer = torch.optim.Adam([latent_pca], lr=5e-2) # learning rate: needs to be appropriately tuned
+    else:
+        # initialize optimizer with learnable latent and learning rate (2e-3)
+        optimizer = torch.optim.Adam([latent_trainable], lr=5e-2)
+
+
+    reached_all_target_points = False
+    for iter in range(max_iters):
+        if reached_all_target_points:
+            break
+        
+        start_time = time.time()  # Start timer
+        optimizer.zero_grad()
+
+        if pca_reduce:
+            # Convert PCA latent back to W+ space and combine trainable and untrainable parts of the latent code
+            latent_trainable_current = stylegan2_generator.pca_to_latent(latent_pca).to(device)
+            latent_current = torch.cat([latent_trainable_current, latent_untrainable], dim=1)
+        else:
+            # concat trainable (gets updated each iteration) and untrainable latent
+            latent_current = torch.cat([latent_trainable, latent_untrainable], dim=1)
+
+        # generate image and feature maps with latent and noise
+        sample2, F2 = stylegan2_generator.generate(latent_current, noise)
+
+        # Call refactored motion supervision loss function
+        loss, reached_all_target_points = motion_supervision_loss(F2, handle_points, target_points, r1, d)
+
+        # Additional loss based on the mask (optional - NOT REALLY USED)
+        if mask is not None:
+            loss += ((F2 - F0) * (1 - mask)).abs().mean() * lam
+        
+        # Optimization step
+        loss.backward()
+        if debug: # Debug gradient flow
+            debug_gradients(latent_pca, loss) # Debug prints to verify gradient flow
+            validate_pca_optimization(latent_pca, iter) # Validate optimization state
+        optimizer.step()
+
+        # tensorboard writing
+        if writer is not None:
+            # Log the loss to TensorBoard
+            writer.add_scalar('Loss', loss.item(), iter)
+
+            # Log images to TensorBoard
+            with torch.no_grad():
+                sample_image = to_image(sample2)
+                writer.add_image(f'Image_iter_{iter}', sample_image, iter, dataformats='HWC')
+
+        # Point Tracking
+        with torch.no_grad():
+            sample3, F3 = stylegan2_generator.generate(latent_current, noise)
+
+            # Update handle points based on L1 distance
+            for i in range(len(handle_points)):
+                fi = P0[i]
+                pi = handle_points[i]
+                minx, miny = update_handle_point(F3, fi, pi, r2)  # Use helper function
+                handle_points[i][0] = minx
+                handle_points[i][1] = miny
+
+        # Print iteration details and yield current results
+        end_time = time.time()
+        elapsed_time = end_time - start_time
+        print(f"Iteration {iter}: Loss = {loss.item():.4f}", elapsed_time)
+        yield sample2, handle_points
+
+
+
+# Initialize generator and load PCA
+def initialize_generator(W_layers=12, n_samples=1000, n_components=100, pca_path='pca_w_plus.pth'):
+    """
+    Initialize the StyleGAN2 generator and load PCA.
+    If the PCA file does not exist, generate it.
+
+    Args:
+        pca_path (str): Path to the PCA file.
+    
+    Returns:
+        g_ema (CustomGenerator): The initialized StyleGAN2 generator.
+    """
+    g_ema = get_stylegan2_generator().to(device)
+
+    # Check if PCA file exists, otherwise generate it
+    if not os.path.exists(pca_path):
+        print(f"PCA file not found at {pca_path}. Generating PCA...")
+        create_fit_save_pca(g_ema, W_layers=W_layers, n_samples=n_samples, n_components=n_components, pca_file=pca_path)
+    
+    g_ema.load_pca(pca_path)
+    print("Generator and PCA loaded.")
+    return g_ema
+
+
+def generate_latent_and_image(g_ema, handle_points, target_points):
+    """
+    Generate latent vectors and the initial image with handle and target points.
+
+    Args:
+        g_ema (CustomGenerator): The initialized StyleGAN2 generator.
+        handle_points (list): List of handle points.
+        target_points (list): List of target points.
+
+    Returns:
+        latent (Tensor): The latent vectors (W+ space).
+        noise (Tensor): The noise tensors.
+        F (Tensor): The feature map from the initial image.
+        handle_points_tensor (list): Handle points as tensors.
+        target_points_tensor (list): Target points as tensors.
+    """
+    # Generate latent and noise
+    latent, noise = g_ema.prepare(styles=[torch.randn(1, 512).to(device)])
+    
+    # Generate image and feature map (full W+ latent space)
+    sample, F = g_ema.generate(latent, noise) #, pca_reduce=True) <- reconstruction of latent space
+
+    # Convert points to tensors
+    handle_points_tensor = [torch.tensor(p).float().to(device) for p in handle_points]
+    target_points_tensor = [torch.tensor(p).float().to(device) for p in target_points]
+
+    # Visualize initial image with points
+    image = to_image(sample)
+    add_points_to_image(image, handle_points)
+    add_points_to_image(image, target_points, type="target")
+    plt.imshow(image)
+    plt.title("Initial Image with Handle and Target Points")
+    plt.show()
+
+    return latent, noise, F, handle_points_tensor, target_points_tensor
+
+
+
+def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=15, pca_reduce=True):
+    """
+    Run the DragGAN optimization process.
+
+    Args:
+        g_ema (CustomGenerator): The initialized StyleGAN2 generator.
+        latent (Tensor): Latent vectors (W+ space).
+        noise (Tensor): Noise tensors.
+        F (Tensor): Feature map from the initial image.
+        handle_points_tensor (list): List of handle points as tensors.
+        target_points_tensor (list): List of target points as tensors.
+        max_iters (int): Maximum number of optimization iterations.
+
+    Returns:
+        optimization_history (list): List of images during optimization.
+        final_image (ndarray): The final optimized image.
+    """
+
+    optimization_history = []
+    for sample2, new_handle_points_tensor in drag_gan(g_ema, latent, noise, F,
+                                                      handle_points_tensor,
+                                                      target_points_tensor,
+                                                      max_iters=max_iters,
+                                                      pca_reduce=pca_reduce,
+                                                      ):
+                                                      
+        image = to_image(sample2)
+        new_handle_points = [p.cpu().numpy().astype('int') for p in new_handle_points_tensor]
+
+        # Update image with new handle points and target points
+        add_points_to_image(image, new_handle_points)
+        add_points_to_image(image, target_points, type="target")
+
+        optimization_history.append(image)  # Save each step for the video
+        print(image.shape)
+        plt.imshow(image)
+        plt.title("Image During Optimization")
+        plt.show()
+
+    final_image = image
+    return optimization_history, final_image
+
+
+def save_results(optimization_history, final_image, output_dir="/teamspace/studios/this_studio/stylegan2/outputs", label="pca"):
+    """
+    Save the final image and the optimization history as a video.
+
+    Args:
+        optimization_history (list): List of images during optimization.
+        final_image (ndarray): The final optimized image.
+        output_dir (str): Directory to save the images and video.
+    """
+    # Ensure output directory exists
+    os.makedirs(output_dir, exist_ok=True)
+
+    # Generate unique file names
+    file_id = uuid.uuid4()
+    image_name = os.path.join(output_dir, "image_" + label + f"_{file_id}.png")
+    video_name = os.path.join(output_dir, "video_" + label + f"_{file_id}.mp4")
+
+    # Save the final image
+    imageio.imsave(image_name, final_image)
+    print(f"Final image saved at: {image_name}")
+
+    # Save the optimization history as a video
+    imageio.mimsave(video_name, optimization_history, fps=5)  # Adjust FPS as needed
+    print(f"Optimization video saved at: {video_name}")
+
+
+def main1():
+    # Apply different strengths and components
+    layer_component_strengths = {
+        0: [(0, -10.0), (1, -2.0)],  # Manipulate layer 0 along PCA components 0 and 1
+        1: [(2, 1.0)]               # Manipulate layer 1 along PCA component 2
+    }
+
+    num_latents = 1
+    w_layers = 12
+
+    # initialize generator
+    g_ema = initialize_generator(pca_path='pca_w_plus_cpu.pth')
+    latent, noise = g_ema.prepare(styles=[torch.randn(1, 512).to(device)])
+
+    # Generate images using the specified manipulations
+    manipulated_images, latent = manipulate_latent_with_pca(
+        generator=g_ema,
+        pca_file='pca_w_plus.pth',  # Path to your PCA file
+        layer_component_strengths=layer_component_strengths,
+        z_samples=num_latents,      # Generate 5 random latent vectors
+        W_layers_u=w_layers,         # Manipulate 12 layers
+        latent=latent
+    )
+
+    # save latent and reuse latent or set random seed?
+
+    # Visualize the manipulated images
+    for i, img in enumerate(manipulated_images):
+        image = to_image(img)
+        print(image.shape)
+        plt.imshow(image)
+        plt.title("Image pca")
+        plt.show()
+
+
+def main2():
+    # 
+    w_layers = 6
+    pca_samples = 10000
+    pca_components = 5
+    max_iters = 30
+
+    # initialize generator
+    g_ema = initialize_generator(W_layers=w_layers, n_samples=pca_samples, n_components=pca_components, pca_path='pca_w_plus_6l.pth')
+
+    # manually set target points
+    handle_points = [(460, 600)]  # Example handle point: x, y: red
+    target_points = [(400, 600)]  # Example target point x, y: blue
+
+    # generate latent vector and image
+    latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+        g_ema, handle_points, target_points
+    )
+
+    # run dragGAN optimization with PCA
+    optimization_history, final_image = run_draggan_optimization(
+        g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True
+    )
+
+    # save final image and video
+    save_results(optimization_history, final_image, label="pca")
+
+    # # run dragGAN optimization regular
+    # optimization_history, final_image = run_draggan_optimization(
+    #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=15, pca_reduce=False
+    # )
+
+    # # save final image and video
+    # save_results(optimization_history, final_image, label="reg")
+
+    writer.close()
+
+
+if __name__ == "__main__":
+
+    os.chdir("/teamspace/studios/this_studio/stylegan2")
+    main1()
+    # main2()
+
+
