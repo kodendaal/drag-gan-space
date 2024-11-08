@@ -5,21 +5,14 @@
 # - Zeqiang Lai (DragGAN implementation: https://github.com/Zeqiang-Lai/DragGAN)
 
 # Pseudo Code (Drag Your GAN)
-
 # 1. Generate latent code z
-
 # 2. Map z to intermediate latent code(s) w (in space W+ (more discriminative))
-
 # 3. Generate feature maps of sixth layer
-
 # 4. Define handle and target points via drag & drop
-
 # 5. Iteratively optimize latent code w with motion supervision and point tracking
-
 # 6. Show edited image
 
 ##### Install StyleGAN2 model (prerequisite)
-
 # !git clone https://github.com/rosinality/stylegan2-pytorch.git stylegan2
 # %cd stylegan2
 # !mkdir outputs
@@ -27,14 +20,16 @@
 # !pip install legacy > /dev/null
 
 #### Define custom StyleGAN2 generator (Step 1-3)
-
 # import os
 # import shutil
 # shutil.rmtree('./stylegan2')
 # # os.chdir('..')
 # # os.getcwd()
 # # os.removedirs('./stylegan2')
+
 import os
+os.chdir("/teamspace/studios/this_studio/DragGAN-Space/DragGANSpace_ko")
+
 import joblib  # For loading/saving PCA model
 import numpy as np
 import torch
@@ -875,7 +870,7 @@ def main2():
 
 if __name__ == "__main__":
 
-    os.chdir("/teamspace/studios/this_studio/stylegan2")
+    os.chdir("/teamspace/studios/this_studio/DragGAN-Space/DragGANSpace_ko")
     main1()
     # main2()
 
