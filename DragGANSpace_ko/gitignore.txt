@@ -133,6 +133,8 @@ wandb/
 *.pkl
 
 # general directories
-./stylegan_models
-./pca_outputs
-./outputs
+stylegan_models/
+pca_models/
+outputs/
+tensorboard_logs/
+sample/
