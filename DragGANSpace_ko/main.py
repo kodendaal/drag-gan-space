@@ -400,7 +400,7 @@ def motion_supervision_loss(F2, handle_points, target_points, r1, d):
     # Check if all target points have been reached in a batched manner
     # dist = (tt - ht).abs().sum(dim=1)
     dist = torch.cdist(tt,ht)
-    print(tt, ht, dist, d)
+    # print(tt, ht, dist, d)
     reached_all_target_points = torch.all(dist <= d)
 
     # # Get all neighbors for each handle point
@@ -426,7 +426,7 @@ def motion_supervision_loss(F2, handle_points, target_points, r1, d):
         # Calculate L1 loss for all neighbors
         loss += l1_loss(f2, f1)
 
-    return loss, reached_all_target_points
+    return loss, reached_all_target_points, dist
 
 
 def update_handle_point(F3, fi, pi, r2):
@@ -474,13 +474,9 @@ def validate_pca_optimization(latent_pca, iter_num):
     if latent_pca.grad is not None:
         assert not torch.isnan(latent_pca.grad).any(), f"NaN gradients at iteration {iter_num}"
 
-# Initialize the TensorBoard SummaryWriter at the start of your script
-log_dir = "./tensorboard_logs"
-os.makedirs(log_dir, exist_ok=True)
-writer = SummaryWriter(log_dir=log_dir)
 
 # Optimize latent code w with motion supervision and point tracking
-def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points, mask=None, max_iters=30, debug=False, pca_reduce=False, W_layers=12):
+def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points, writer=None, mask=None, max_iters=30, debug=False, pca_reduce=False, W_layers=12):
     """
     Optimize the latent code using motion supervision and point tracking.
     """
@@ -502,19 +498,19 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
             latent_pca = latent_pca_init.clone().detach().requires_grad_(True)
         assert latent_pca.requires_grad, "PCA latents must require gradients"
 
-        # # Initialize optimizer
-        print(latent_pca.shape)
-        optimizer = torch.optim.Adam([latent_pca], lr=5e-1) # learning rate: needs to be appropriately tuned
+        # Initialize optimizer
+        optimizer = torch.optim.AdamW([latent_pca], lr=5e-2) # learning rate: needs to be appropriately tuned
     else:
         # initialize optimizer with learnable latent and learning rate (2e-3)
-        optimizer = torch.optim.Adam([latent_trainable], lr=2e-3)
+        optimizer = torch.optim.AdamW([latent_trainable], lr=2e-3) # adam or adamW
 
     reached_all_target_points = False
+    total_start_time = time.time()
     for iter in range(max_iters):
         if reached_all_target_points:
             break
         
-        start_time = time.time()  # Start timer
+        iter_start_time = time.time()  # Start timer
         optimizer.zero_grad()
 
         if pca_reduce:
@@ -529,23 +525,34 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
         sample2, F2 = stylegan2_generator.generate(latent_current, noise)
 
         # Call refactored motion supervision loss function
-        loss, reached_all_target_points = motion_supervision_loss(F2, handle_points, target_points, r1, d)
+        loss, reached_all_target_points, pt_dist = motion_supervision_loss(F2, handle_points, target_points, r1, d)
 
-        # Additional loss based on the mask (optional - NOT REALLY USED)
-        if mask is not None:
-            loss += ((F2 - F0) * (1 - mask)).abs().mean() * lam
+        # # Additional loss based on the mask (optional - NOT REALLY USED)
+        # if mask is not None:
+        #     loss += ((F2 - F0) * (1 - mask)).abs().mean() * lam
         
         # Optimization step
         loss.backward()
-        if debug: # Debug gradient flow
-            debug_gradients(latent_pca, loss) # Debug prints to verify gradient flow
-            validate_pca_optimization(latent_pca, iter) # Validate optimization state
+        # if debug: # Debug gradient flow
+        #     debug_gradients(latent_pca, loss) # Debug prints to verify gradient flow
+        #     validate_pca_optimization(latent_pca, iter) # Validate optimization state
         optimizer.step()
 
         # tensorboard writing
         if writer is not None:
+            # Record optimization time
+            optimization_time = time.time() - iter_start_time
+            writer.add_scalar('Optimization Time', optimization_time, iter)
+
             # Log the loss to TensorBoard
             writer.add_scalar('Loss', loss.item(), iter)
+
+            # Calculate average gradient magnitude
+            grad_magnitude = latent_trainable.grad.abs().mean().item() if latent_trainable.grad is not None else 0
+            writer.add_scalar('Gradient Magnitude', grad_magnitude, iter)
+
+            # Record L2 point distances
+            writer.add_scalar('Point Distance', pt_dist.item(), iter)
 
             # Log images to TensorBoard
             with torch.no_grad():
@@ -553,6 +560,7 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
                 writer.add_image(f'Image_iter_{iter}', sample_image, iter, dataformats='HWC')
 
         # Point Tracking
+        point_tracking_start_time = time.time()
         with torch.no_grad():
             sample3, F3 = stylegan2_generator.generate(latent_current, noise)
 
@@ -564,10 +572,22 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
                 handle_points[i][0] = minx
                 handle_points[i][1] = miny
 
+        
+        total_elapsed_time = time.time() - total_start_time
+        
+        if writer is not None:
+            # Record point tracking time
+            point_tracking_time = time.time() - point_tracking_start_time
+            writer.add_scalar('Point Tracking Time', point_tracking_time, iter)
+
+            # Record total time elapsed
+            writer.add_scalar('Total Time Elapsed', total_elapsed_time, iter)
+
         # Print iteration details and yield current results
         end_time = time.time()
-        elapsed_time = end_time - start_time
-        print(f"Iteration {iter}: Loss = {loss.item():.4f}", elapsed_time)
+        elapsed_time = end_time - iter_start_time
+
+        print(f"Iteration {iter}: Loss {loss.item():.4f}: Pt Dist {pt_dist.item():.4f}: iter time {elapsed_time:.2f}: total time {total_elapsed_time:.2f}")
         yield sample2, handle_points
 
 
@@ -615,7 +635,6 @@ def generate_latent_and_image(g_ema, handle_points, target_points, pca_reduce=Tr
     # Generate latent and noise
     if latent_include is None:
         latent, noise = g_ema.prepare(styles=[torch.randn(1, 512).to(device)])
-        print(latent.shape)
         # Generate image and feature map (full W+ latent space)
         sample, F = g_ema.generate(latent, noise, pca_reduce=pca_reduce, W_layer=W_layers) # <- reconstruction of latent space
     else:
@@ -637,7 +656,7 @@ def generate_latent_and_image(g_ema, handle_points, target_points, pca_reduce=Tr
 
 
 
-def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=15, pca_reduce=True, W_layer=12):
+def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=15, pca_reduce=True, W_layer=12, writer=None):
     """
     Run the DragGAN optimization process.
 
@@ -661,7 +680,8 @@ def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, targ
                                                       target_points_tensor,
                                                       max_iters=max_iters,
                                                       pca_reduce=pca_reduce,
-                                                      W_layers=W_layer
+                                                      W_layers=W_layer,
+                                                      writer=writer
                                                       ):
                                                       
         image = to_image(sample2)
@@ -672,7 +692,6 @@ def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, targ
         add_points_to_image(image, target_points, type="target")
 
         optimization_history.append(image)  # Save each step for the video
-        print(image.shape)
         plt.imshow(image)
         plt.title("Image During Optimization")
         plt.show()
@@ -777,7 +796,6 @@ def main1():
     # Visualize the manipulated images
     for i, img in enumerate(manipulated_images):
         image = to_image(img)
-        print(image.shape)
         plt.imshow(image)
         plt.title("Image pca")
         plt.show()
@@ -785,6 +803,13 @@ def main1():
 
 def main2(latent_=None):
     
+
+    # # Initialize the TensorBoard SummaryWriter at the start of your script
+    # log_dir = "./tensorboard_logs"
+    # os.makedirs(log_dir, exist_ok=True)
+    # writer = SummaryWriter(log_dir=log_dir)
+    
+
     w_layers = 6
 
     if w_layers == 6:
@@ -797,7 +822,7 @@ def main2(latent_=None):
         raise ValueError('set appropriate number of layers')
 
     pca_samples = 10000
-    pca_components = 512
+    pca_components = 256
     max_iters = 15
 
     chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
@@ -823,23 +848,23 @@ def main2(latent_=None):
             g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
         )
 
-    # # run dragGAN optimization with PCA
-    # optimization_history, final_image = run_draggan_optimization(
-    #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers
-    # )
-
-    # # save final image and video
-    # save_results(optimization_history, final_image, label="pca")
-
-    # run dragGAN optimization regular
+    # run dragGAN optimization with PCA
     optimization_history, final_image = run_draggan_optimization(
-        g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=False, W_layer=w_layers
+        g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=None
     )
 
     # save final image and video
-    save_results(optimization_history, final_image, label="reg")
+    save_results(optimization_history, final_image, label="pca")
 
-    writer.close()
+    # # run dragGAN optimization regular
+    # optimization_history, final_image = run_draggan_optimization(
+    #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=False, W_layer=w_layers, writer=None,
+    # )
+
+    # # save final image and video
+    # save_results(optimization_history, final_image, label="reg")
+
+    # writer.close()
 
 def main3():
 
@@ -879,7 +904,7 @@ if __name__ == "__main__":
     # main1()
 
     # generator manipulations - dragGAN
-    best_latents = torch.load('./sample/best_latents_dog.pt', weights_only=False)
+    best_latents = torch.load('./sample/best_latents_dogs.pt', weights_only=False)
     main2(best_latents[2])     
 
     # find reference generated images via multiple sampling
