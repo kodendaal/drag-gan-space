@@ -131,3 +131,10 @@ dmypy.json
 wandb/
 *.lmdb/
 *.pkl
+
+# general directories
+stylegan_models/
+pca_models/
+outputs/
+tensorboard_logs/
+sample/

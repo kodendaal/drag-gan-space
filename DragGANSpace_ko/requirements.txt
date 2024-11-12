@@ -1,3 +1,13 @@
-ninja 
-huggingface_hub
-legacy
+ipython
+ipykernel 
+numpy
+joblib
+numpy
+huggingface-hub
+scikit-learn
+matplotlib
+imageio
+imageio-ffmpeg
+torch
+torchvision
+tensorboard
