@@ -30,6 +30,7 @@
 import os
 # os.chdir("/teamspace/studios/this_studio/DragGAN-Space/DragGANSpace_ko")
 
+import itertools
 import joblib  # For loading/saving PCA model
 import numpy as np
 import torch
@@ -216,7 +217,6 @@ class CustomGenerator(Generator):
                 align_corners=False
             )
             return image, feature_maps
-
         return image
 
 
@@ -246,7 +246,7 @@ def to_image(tensor):
     return arr.astype('uint8')
 
 
-def add_points_to_image(image, points, type="handle", size=10, color_handle=[255, 0, 0], color_target=[0, 0, 255]):
+def add_points_to_image(image, points, type="handle", size=5, color_handle=[255, 0, 0], color_target=[0, 0, 255]):
     # Set color based on point type
     if type == "handle":
         color_value = color_handle  # Red for handle points
@@ -476,12 +476,13 @@ def validate_pca_optimization(latent_pca, iter_num):
 
 
 # Optimize latent code w with motion supervision and point tracking
-def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points, writer=None, mask=None, max_iters=30, debug=False, pca_reduce=False, W_layers=12):
+def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points, writer=None, mask=None, max_iters=30, debug=False, pca_reduce=False, W_layers=12, lr=2e-3):
     """
     Optimize the latent code using motion supervision and point tracking.
     """
     # Parameters (TUNE?)
-    r1, r2, lam, d = 3, 12, 20, 10
+    # r1, r2, lam, d = 3, 12, 20, 10
+    r1, r2, lam, d = 6, 24, 20, 10
     
     F0 = F.detach().clone()  # Clone the original feature map
     P0 = [F0[:, :, hp[1].int(), hp[0].int()] for hp in handle_points]  # Save original feature points
@@ -499,10 +500,10 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
         assert latent_pca.requires_grad, "PCA latents must require gradients"
 
         # Initialize optimizer
-        optimizer = torch.optim.AdamW([latent_pca], lr=5e-2) # learning rate: needs to be appropriately tuned
+        optimizer = torch.optim.AdamW([latent_pca], lr=lr) # learning rate: needs to be appropriately tuned
     else:
         # initialize optimizer with learnable latent and learning rate (2e-3)
-        optimizer = torch.optim.AdamW([latent_trainable], lr=2e-3) # adam or adamW
+        optimizer = torch.optim.AdamW([latent_trainable], lr=lr) # adam or adamW
 
     reached_all_target_points = False
     total_start_time = time.time()
@@ -534,7 +535,7 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
         # Optimization step
         loss.backward()
         # if debug: # Debug gradient flow
-        #     debug_gradients(latent_pca, loss) # Debug prints to verify gradient flow
+        # debug_gradients(latent_pca, loss) # Debug prints to verify gradient flow
         #     validate_pca_optimization(latent_pca, iter) # Validate optimization state
         optimizer.step()
 
@@ -546,9 +547,9 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
 
             # Log the loss to TensorBoard
             writer.add_scalar('Loss', loss.item(), iter)
-
+            
             # Calculate average gradient magnitude
-            grad_magnitude = latent_trainable.grad.abs().mean().item() if latent_trainable.grad is not None else 0
+            grad_magnitude = latent_pca.grad.norm().item() if latent_pca.grad is not None else 0
             writer.add_scalar('Gradient Magnitude', grad_magnitude, iter)
 
             # Record L2 point distances
@@ -557,8 +558,8 @@ def drag_gan(stylegan2_generator, latent, noise, F, handle_points, target_points
             # Log images to TensorBoard
             with torch.no_grad():
                 sample_image = to_image(sample2)
-                writer.add_image(f'Image_iter_{iter}', sample_image, iter, dataformats='HWC')
-
+                # writer.add_image(f'Image_iter_{iter}', sample_image, iter, dataformats='HWC')
+                writer.add_image("iteration_images", sample_image, global_step=iter, dataformats='HWC')
         # Point Tracking
         point_tracking_start_time = time.time()
         with torch.no_grad():
@@ -644,19 +645,19 @@ def generate_latent_and_image(g_ema, handle_points, target_points, pca_reduce=Tr
     handle_points_tensor = [torch.tensor(p).float().to(device) for p in handle_points]
     target_points_tensor = [torch.tensor(p).float().to(device) for p in target_points]
 
-    # Visualize initial image with points
-    image = to_image(sample)
-    add_points_to_image(image, handle_points)
-    add_points_to_image(image, target_points, type="target")
-    plt.imshow(image)
-    plt.title("Initial Image with Handle and Target Points")
-    plt.show()
+    # # Visualize initial image with points
+    # image = to_image(sample)
+    # add_points_to_image(image, handle_points)
+    # add_points_to_image(image, target_points, type="target")
+    # plt.imshow(image)
+    # plt.title("Initial Image with Handle and Target Points")
+    # plt.show()
 
     return latent, noise, F, handle_points_tensor, target_points_tensor
 
 
 
-def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=15, pca_reduce=True, W_layer=12, writer=None):
+def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=15, pca_reduce=True, W_layer=12, writer=None, lr=2e-3):
     """
     Run the DragGAN optimization process.
 
@@ -681,7 +682,8 @@ def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, targ
                                                       max_iters=max_iters,
                                                       pca_reduce=pca_reduce,
                                                       W_layers=W_layer,
-                                                      writer=writer
+                                                      writer=writer,
+                                                      lr=lr
                                                       ):
                                                       
         image = to_image(sample2)
@@ -692,9 +694,9 @@ def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, targ
         add_points_to_image(image, target_points, type="target")
 
         optimization_history.append(image)  # Save each step for the video
-        plt.imshow(image)
-        plt.title("Image During Optimization")
-        plt.show()
+        # plt.imshow(image)
+        # plt.title("Image During Optimization")
+        # plt.show()
 
     final_image = image
     return optimization_history, final_image
@@ -803,79 +805,88 @@ def main1():
 
 def main2(latent_=None):
     
+    # Define parameter ranges
+    # num_w_layers = [12, 6]
+    # num_pca_components = [512, 256, 128, 64]
+    # num_lr = [2e-3, 5e-2, 1e-1]
 
-    # # Initialize the TensorBoard SummaryWriter at the start of your script
-    # log_dir = "./tensorboard_logs"
-    # os.makedirs(log_dir, exist_ok=True)
-    # writer = SummaryWriter(log_dir=log_dir)
-    
+    # hyper parameter search ranges
+    num_w_layers = [12, 6]
+    num_pca_components = [512, 384, 256, 128]
+    num_lr = [2e-3, 5e-2, 1e-1]
 
-    w_layers = 6
-
-    if w_layers == 6:
-        set_pca_path='./pca_models/pca_w_plus_6l_cpu_afhq_cat.pth'
-        # set_pca_path='./pca_models/pca_w_plus_6l_cpu_ffhq.pth'
-    elif w_layers == 12:
-        set_pca_path='./pca_models/pca_w_plus_12l_cpu_afhq_cat.pth'
-        # set_pca_path='./pca_models/pca_w_plus_12l_cpu_ffhq.pth'
-    else:
-        raise ValueError('set appropriate number of layers')
-
+    # fixed constants
     pca_samples = 10000
-    pca_components = 256
-    max_iters = 15
+    max_iters = 100
 
-    chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
-    # chkpt_path = "afhqwild.pt" # set stylegan generator size=512x512
-    # chkpt_path = "stylegan2-ffhq-config-f.pt" # set stylegan generator size=1024x1024
+    # Create combinations of parameters
+    param_combinations = itertools.product(num_w_layers, num_pca_components, num_lr)
+    i = 1
+    for w_layers, pca_components, lr in param_combinations:
+        # Set up a unique log directory for each combination
+        log_dir = f"./tensorboard_logs/w_layers_{w_layers}_pca_{pca_components}_lr_{lr}"
+        os.makedirs(log_dir, exist_ok=True)
+        writer = SummaryWriter(log_dir=log_dir)
 
+        if w_layers == 6:
+            set_pca_path='./pca_models/pca_w_plus_6l_cpu_afhq_dog.pth'
+        elif w_layers == 12:
+            set_pca_path='./pca_models/pca_w_plus_12l_cpu_afhq_dog.pth'
+        else:
+            raise ValueError('set appropriate number of layers')
 
-    # initialize generator
-    g_ema = initialize_generator(W_layers=w_layers, n_samples=pca_samples, n_components=pca_components, pca_path=set_pca_path, chkpt_file=chkpt_path)
+        chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
+        # chkpt_path = "afhqwild.pt" # set stylegan generator size=512x512
+        # chkpt_path = "stylegan2-ffhq-config-f.pt" # set stylegan generator size=1024x1024
 
-    # manually set target points
-    handle_points = [(290, 400)]  # Example handle point: x, y: red
-    target_points = [(200, 400)]  # Example target point x, y: blue
+        print('Test:',i, ', w_layers',w_layers,', pca',pca_components,', lr',lr)
 
-    if latent_ is None:
-        # generate latent vector and image
-        latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
-            g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, 
+        # initialize generator
+        g_ema = initialize_generator(W_layers=w_layers, n_samples=pca_samples, n_components=pca_components, pca_path=set_pca_path, chkpt_file=chkpt_path)
+
+        # manually set target points
+        handle_points = [(290, 400)]  # Example handle point: x, y: red
+        target_points = [(200, 400)]  # Example target point x, y: blue
+
+        if latent_ is None:
+            # generate latent vector and image
+            latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+                g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, 
+            )
+        else:
+            # generate latent vector and image
+            latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+                g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
+            )
+
+        # run dragGAN optimization with PCA
+        optimization_history, final_image = run_draggan_optimization(
+            g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=writer, lr=lr,
         )
-    else:
-        # generate latent vector and image
-        latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
-            g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
-        )
 
-    # run dragGAN optimization with PCA
-    optimization_history, final_image = run_draggan_optimization(
-        g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=None
-    )
+        # save final image and video
+        save_results(optimization_history, final_image, label=f"pca_w_layers_{w_layers}_pca_{pca_components}_lr_{lr}")
 
-    # save final image and video
-    save_results(optimization_history, final_image, label="pca")
 
-    # # run dragGAN optimization regular
-    # optimization_history, final_image = run_draggan_optimization(
-    #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=False, W_layer=w_layers, writer=None,
-    # )
+        # # run dragGAN optimization regular
+        # optimization_history, final_image = run_draggan_optimization(
+        #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=False, W_layer=w_layers, writer=None, lr=lr,
+        # )
 
-    # # save final image and video
-    # save_results(optimization_history, final_image, label="reg")
+        # # save final image and video
+        # save_results(optimization_history, final_image, label="reg")
 
-    # writer.close()
+        writer.close()
+        i += 1
 
 def main3():
 
     w_layers = 6
 
     if w_layers == 6:
-        # set_pca_path='./pca_models/pca_w_plus_6l_cpu_afhq_cat.pth'
-        set_pca_path='./pca_models/pca_w_plus_6l_cpu_ffhq.pth'
+        set_pca_path='./pca_models/pca_w_plus_6l_cpu_afhq_dog.pth'
     elif w_layers == 12:
-        # set_pca_path='./pca_models/pca_w_plus_12l_cpu_afhq_cat.pth'
-        set_pca_path='./pca_models/pca_w_plus_12l_cpu_ffhq.pth'
+        set_pca_path='./pca_models/pca_w_plus_12l_cpu_afhq_dog.pth'
     else:
         raise ValueError('set appropriate number of layers')
 
