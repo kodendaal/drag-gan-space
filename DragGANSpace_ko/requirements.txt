@@ -3,6 +3,7 @@ ipykernel
 numpy
 joblib
 numpy
+pandas
 huggingface-hub
 scikit-learn
 matplotlib
