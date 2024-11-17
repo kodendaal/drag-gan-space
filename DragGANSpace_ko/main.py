@@ -46,6 +46,8 @@ from torch.profiler import profile, record_function, ProfilerActivity
 import time
 import uuid
 import imageio
+from PIL import Image
+import io
 
 import tensorboard
 from torch.utils.tensorboard import SummaryWriter
@@ -283,8 +285,9 @@ def create_fit_save_pca(g_ema, W_layers=12, n_samples=1000, pca_file='./pca_mode
 
     # Stack into a tensor and reshape to [N, 12*512]
     w_vectors = torch.cat(w_vectors, dim=0)
+    print(w_vectors.shape)
     w_vectors_flattened = w_vectors.view(n_samples, -1)
-
+    print(w_vectors_flattened.shape)
     w_plus_mean = torch.mean(w_vectors_flattened, dim=0)
     w_plus_centered = w_vectors_flattened - w_plus_mean
 
@@ -294,6 +297,53 @@ def create_fit_save_pca(g_ema, W_layers=12, n_samples=1000, pca_file='./pca_mode
     # Calculate explained variance and explained variance ratio
     explained_variance = S**2 / (n_samples - 1)
     explained_variance_ratio = explained_variance / explained_variance.sum()
+
+
+    # import matplotlib.pyplot as plt
+    # import numpy as np
+
+    # # Sample data for explained variance (replace with actual data if available)
+    # cumulative_variance = np.cumsum(explained_variance_ratio)
+
+    # # Identify cumulative explained variance at specific points: 64, 128, 256, and 512
+    # points = [64, 128, 256, 512]
+    # cumulative_at_points = {point: cumulative_variance[point - 1] for point in points}
+    # print(cumulative_at_points)
+
+    # # Define the number of components
+    # components = np.arange(1, len(explained_variance_ratio) + 1)
+
+    # # Create figure and axis
+    # fig, ax1 = plt.subplots(figsize=(8, 4))
+
+    # # Plotting individual explained variance as bars
+    # ax1.bar(components, explained_variance_ratio*100, color='gray', label='Individual', width=1.0)
+    # ax1.set_xlabel('Number of Components')
+    # ax1.set_ylabel('Individual (%)', color='black')
+    # # ax1.set_ylim(0, 10)
+    # ax1.set_xlim(-5, 512)
+    # # ax1.set_xticks(components)
+
+    # # Set x-axis ticks to specific intervals and add key points (64, 128, 256, 512)
+    # tick_points = [8, 16, 32, 64, 128, 256, 512]  # Adding more spread out points
+    # ax1.set_xticks(tick_points)
+    # ax1.set_xticklabels(tick_points, rotation=90, fontsize=10)
+
+    # # Creating a second y-axis for cumulative variance
+    # ax2 = ax1.twinx()
+    # ax2.plot(components, cumulative_variance*100, color='darkred', linestyle='--', alpha=0.65, linewidth=1.5, label='Cumulative')
+    # ax2.set_ylabel('Cumulative (%)', color='darkred')
+
+    # # Highlighting specific cumulative variance points
+    # highlight_points = [8, 16, 32, 64, 128, 256, 512]
+    # highlight_values = [cumulative_variance[point - 1]*100 for point in highlight_points]
+    # ax2.scatter(highlight_points, highlight_values, color='darkred', s=50, zorder=5)
+    # for point, value in zip(highlight_points, highlight_values):
+    #     ax2.annotate(f"{value:.1f}%", (point, value), textcoords="offset points", xytext=(5,5), ha='center', color='darkred')
+
+    # # Show plot
+    # plt.show()
+
 
     # Save the PCA components (V) for use later
     torch.save({'components': V[:, :512], 
@@ -632,7 +682,7 @@ def initialize_generator(W_layers=12, n_samples=1000, n_components=100, pca_path
     if not os.path.exists(pca_path):
         print(f"PCA file not found at {pca_path}. Generating PCA...")
         create_fit_save_pca(g_ema, W_layers=W_layers, n_samples=n_samples, pca_file=pca_path)
-    
+    print(pca_path)
     g_ema.load_pca(pca_path, n_components)
     print("Generator and PCA loaded.")
     return g_ema
@@ -836,8 +886,8 @@ def main2(latent_=None):
     # num_pca_components = [512, 256, 128, 64]
     # num_lr = [2e-3, 5e-2, 1e-1]
 
-    num_w_layers = [3]
-    num_pca_components = [10]
+    num_w_layers = [1]
+    num_pca_components = [100]
     num_lr = [5e-1]
 
 
@@ -866,30 +916,30 @@ def main2(latent_=None):
         # initialize generator
         g_ema = initialize_generator(W_layers=w_layers, n_samples=pca_samples, n_components=pca_components, pca_path=set_pca_path, chkpt_file=chkpt_path)
         print(g_ema.total_explained_variance_ratio)
-        writer.add_scalar('total explained variacne', g_ema.total_explained_variance_ratio, i)
+        writer.add_scalar('total explained variance', g_ema.total_explained_variance_ratio, i)
 
-        # manually set target points
-        handle_points = [(290, 400)]  # Example handle point: x, y: red
-        target_points = [(200, 400)]  # Example target point x, y: blue
+        # # manually set target points
+        # handle_points = [(290, 400)]  # Example handle point: x, y: red
+        # target_points = [(200, 400)]  # Example target point x, y: blue
 
-        if latent_ is None:
-            # generate latent vector and image
-            latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
-                g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, 
-            )
-        else:
-            # generate latent vector and image
-            latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
-                g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
-            )
+        # if latent_ is None:
+        #     # generate latent vector and image
+        #     latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+        #         g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, 
+        #     )
+        # else:
+        #     # generate latent vector and image
+        #     latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+        #         g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
+        #     )
 
-        # run dragGAN optimization with PCA
-        optimization_history, final_image = run_draggan_optimization(
-            g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=writer, lr=lr,
-        )
+        # # run dragGAN optimization with PCA
+        # optimization_history, final_image = run_draggan_optimization(
+        #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=writer, lr=lr,
+        # )
 
-        # save final image and video
-        save_results(optimization_history, final_image, label=f"pca_w_layers_{w_layers}_pca_{pca_components}_lr_{lr}")
+        # # save final image and video
+        # save_results(optimization_history, final_image, label=f"pca_w_layers_{w_layers}_pca_{pca_components}_lr_{lr}")
 
 
         # # run dragGAN optimization regular
@@ -973,10 +1023,126 @@ def extract_data_from_event_files(logdir):
     return full_dataframe
 
 
-def smooth_values(values, alpha=0.1):
-    smoothed = values.ewm(alpha=(1 - alpha)).mean()
+def extract_images_from_event_files(logdir):
+    """
+    Extracts all image data from TensorBoard event files in a specified directory.
 
-    return smoothed
+    Parameters:
+    logdir (str): Path to the directory containing the event files.
+
+    Returns:
+    dict: A dictionary where each key is a tag (metric name),
+          and each value is a list of tuples with (step, image_array).
+    """
+    # Locate all event files in the directory
+    event_files = glob.glob(f"{logdir}/**/events.*", recursive=True)
+    image_data = {}
+
+    for file in event_files:
+        test_tag = file.split("\\")[1]  # Extract the overarching tag
+
+        # Load the event file using TensorBoard's EventAccumulator
+        event_acc = event_accumulator.EventAccumulator(file)
+        event_acc.Reload()
+
+        # Extract image metrics
+        for tag in event_acc.Tags().get('images', []):
+            events = event_acc.Images(tag)
+
+            # Process each image event
+            for event in events:
+                step = event.step
+                image_string = event.encoded_image_string
+                # img = io.decode_image(image_string).numpy()
+                # Decode the image using Pillow
+                image = Image.open(io.BytesIO(image_string))
+                img_array = np.array(image)
+
+                # Append the image and metadata
+                if tag not in image_data:
+                    image_data[test_tag] = []
+                image_data[test_tag].append((step, img_array))
+    return image_data
+
+
+def plot_images(image_data, grid_size=(4, 4), figsize=(8, 6)):
+    """
+    Plot images in a grid format.
+
+    Parameters:
+    image_data (dict): Dictionary with image data as lists of (step, image_array).
+    grid_size (tuple): Number of rows and columns in the grid.
+    figsize (tuple): Figure size for the plot.
+    """
+    all_images = []
+    all_tags = []
+    points = [(200, 400), (290, 400)]  # Example target point x, y: blue
+    color_target=([0, 0, 255], [255, 0, 0])
+    size=5
+
+    # left_labels = ["0.1", "0.05", "0.002"]
+    # top_labels = ["64", "128", "256", "512"]
+    # top_labels = ["Baseline"]
+
+    # Collect the final image for each tag
+    for tag, images in image_data.items():
+        if tag[:11] == 'w_layers_12': 
+            final_image = images[-1][1]  # Take the last logged image
+            h, w = final_image.shape[:2]
+            i = 0
+            for x, y in points:
+                final_image[max(0, y - size):min(y + size, h - 1),
+                        max(0, x - size):min(x + size, w - 1), :] = color_target[i]
+                i += 1
+
+            all_images.append(final_image)
+            all_tags.append(tag)
+
+    fig, axes = plt.subplots(grid_size[0], grid_size[1], figsize=figsize)
+    axes = axes.flatten()
+    for ax, img, tag in zip(axes, all_images, all_tags):
+        ax.imshow(img / 255.0)  # Normalize to [0, 1] for display
+        ax.axis('off')
+        ax.set_title(tag, fontsize=6)
+    # Hide unused subplots
+    for ax in axes[len(all_images):]:
+        ax.axis('off')
+    # plt.tight_layout()
+
+    # # Add top labels (for columns)
+    # if top_labels:
+    #     for col, label in enumerate(top_labels):
+    #         fig.text(
+    #             # 0.12 + (col * (1 / grid_size[1])),  # X position
+    #             # 1.0125,  # Y position (above the grid)
+    #             0.5 + (col * (1 / grid_size[1])),  # X position
+    #             1.0125,  # Y position (above the grid)
+    #             label,
+    #             ha='center',
+    #             va='center',
+    #             fontsize=12,
+    #             # weight='bold'
+    #         )
+
+    # # Add left labels (for rows)
+    # if left_labels:
+    #     for row, label in enumerate(left_labels):
+    #         fig.text(
+    #             # -0.015,  # X position (left of the grid)
+    #             # 0.85 - (row * (1 / grid_size[0])),  # Y position
+    #             0.36,  # X position (left of the grid)
+    #             0.85 - (row * (1 / grid_size[0])),  # Y position
+    #             label,
+    #             ha='center',
+    #             va='center',
+    #             fontsize=12,
+    #             # weight='bold',
+    #             rotation='vertical'
+    #         )
+
+    plt.subplots_adjust(wspace=0.1, hspace=0.1)  # Reduce whitespace between images
+    plt.tight_layout(pad=0)  # Further tighten layout with minimal padding
+    plt.show()
 
 
 def plot_tags_combined(dataframe, selected_tests=None, smoothing_alpha=0.1):
@@ -1004,7 +1170,9 @@ def plot_tags_combined(dataframe, selected_tests=None, smoothing_alpha=0.1):
             # Filter data for the current tag_test_unique
             test_tag_data = tag_data[tag_data['test_tag'] == test_tag]
             test_tag_data = test_tag_data.copy()  # Avoid SettingWithCopyWarning
-            test_tag_data['smoothed_value'] = smooth_values(test_tag_data['value'], alpha=smoothing_alpha)
+
+            # test_tag_data['smoothed_value'] = smooth_values(test_tag_data['value'], alpha=smoothing_alpha)
+            test_tag_data['smoothed_value'] =  test_tag_data['value'].ewm(alpha=(1 - smoothing_alpha)).mean()
             
             # Plot smoothed and raw values with matching colors
             plt.plot(test_tag_data['step'], test_tag_data['smoothed_value'], label=f'Smoothed {test_tag}', color=color, linewidth=2)
@@ -1024,7 +1192,7 @@ if __name__ == "__main__":
     # pca manipulations - GANSpace
     # main1()
 
-    # generator manipulations - dragGAN
+    # # generator manipulations - dragGAN
     # best_latents = torch.load('./sample/best_latents_dogs.pt', weights_only=False)
     # main2(best_latents[2])     
 
@@ -1033,14 +1201,21 @@ if __name__ == "__main__":
 
     # fav_dog_2 = best_latents[2]
 
-
     logdir = 'tensorboard_logs'
-    dataframes = extract_data_from_event_files(logdir)
+    # dataframes = extract_data_from_event_files(logdir)
 
-    tests_retain = [
-        'w_layers_6_pca_384_lr_0.1', 
-        'w_layers_12_pca_128_lr_0.1',
-        'w_layers_12_pca_512_lr_0.05',
-        ]
-    plot_tags_combined(dataframes, selected_tests=tests_retain, smoothing_alpha=0.9999)
+    # tests_retain = [
+    #     'w_layers_6_pca_384_lr_0.1', 
+    #     'w_layers_12_pca_128_lr_0.1',
+    #     'w_layers_12_pca_512_lr_0.05',
+    #     ]
+    # plot_tags_combined(dataframes, selected_tests=tests_retain, smoothing_alpha=0.9999)
 
+    # Example usage
+    # logdir = "path/to/your/tensorboard/logs"  # Replace with your actual log directory
+    image_data = extract_images_from_event_files(logdir)
+
+    if image_data:
+        plot_images(image_data, grid_size=(4, 4))  # Adjust grid size as needed
+    else:
+        print("No images found in the event files.")
