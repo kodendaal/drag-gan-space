@@ -48,6 +48,10 @@ import uuid
 import imageio
 from PIL import Image
 import io
+import numpy as np
+from skimage.metrics import mean_squared_error, structural_similarity
+from skimage.io import imread
+
 
 import tensorboard
 from torch.utils.tensorboard import SummaryWriter
@@ -58,7 +62,7 @@ from generate import Generator  # Your existing generator import
 
 # Detect device (CPU or GPU)
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-seed = 999
+seed = 42
 torch.manual_seed(seed)
 torch.cuda.manual_seed(seed)
 np.random.seed(seed)
@@ -399,14 +403,14 @@ def manipulate_latent_with_pca(generator, pca_file=None, layer_component_strengt
     return manipulated_images, latent
 
 
-def get_neighbors(pos_x, pos_y, distance):
+def get_neighbors(pos_x, pos_y, distance, max_x=512, max_y=512):
     """
     Compute all surrounding pixels whose distance is less than the
-    given distance value (r1 and r2 in the paper)
+    given distance value (r1 and r2 in the paper), ensuring they fall within the image bounds.
     """
     points = []
-    for i in range(pos_x - (distance - 1), pos_x + distance):
-        for j in range(pos_y - (distance - 1), pos_y + distance):
+    for i in range(max(0, pos_x - (distance - 1)), min(max_x, pos_x + distance)):
+        for j in range(max(0, pos_y - (distance - 1)), min(max_y, pos_y + distance)):
             points.append(torch.tensor([i, j]).float().to(device))
     return points
 
@@ -765,9 +769,9 @@ def run_draggan_optimization(g_ema, latent, noise, F, handle_points_tensor, targ
         add_points_to_image(image, target_points, type="target")
 
         optimization_history.append(image)  # Save each step for the video
-        # plt.imshow(image)
-        # plt.title("Image During Optimization")
-        # plt.show()
+        plt.imshow(image)
+        plt.title("Image During Optimization")
+        plt.show()
 
     final_image = image
     return optimization_history, final_image
@@ -886,14 +890,15 @@ def main2(latent_=None):
     # num_pca_components = [512, 256, 128, 64]
     # num_lr = [2e-3, 5e-2, 1e-1]
 
-    num_w_layers = [1]
-    num_pca_components = [100]
-    num_lr = [5e-1]
+    num_w_layers = [3]
+    num_pca_components = [32]
+    num_lr = [5e-2]
 
 
     # fixed constants
     pca_samples = 1000
-    max_iters = 100
+    max_iters = 50
+    mode = 'PCA'
 
     # Create combinations of parameters
     param_combinations = itertools.product(num_w_layers, num_pca_components, num_lr)
@@ -901,13 +906,17 @@ def main2(latent_=None):
     i = 1
     for w_layers, pca_components, lr in param_combinations:
         # Set up a unique log directory for each combination
-        log_dir = f"./tensorboard_logs/w_layers_{w_layers}_pca_{pca_components}_lr_{lr}"
+        if mode == 'PCA':
+            log_dir = f"./tensorboard_logs/{mode}_w_layers_{w_layers}_pca_{pca_components}_lr_{lr}"
+        else:
+            log_dir = f"./tensorboard_logs/{mode}_lr_{lr}"
         os.makedirs(log_dir, exist_ok=True)
         writer = SummaryWriter(log_dir=log_dir)
 
 
-        set_pca_path =f'./pca_models/pca_w_plus_{w_layers}l_cpu_afhq_dog.pth'
-        chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
+        set_pca_path =f'./pca_models/pca_w_plus_{w_layers}l_cpu_afhq_ft.pth'
+        # chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
+        chkpt_path = "network-saved-000144.pt"
         # chkpt_path = "afhqwild.pt" # set stylegan generator size=512x512
         # chkpt_path = "stylegan2-ffhq-config-f.pt" # set stylegan generator size=1024x1024
 
@@ -918,40 +927,43 @@ def main2(latent_=None):
         print(g_ema.total_explained_variance_ratio)
         writer.add_scalar('total explained variance', g_ema.total_explained_variance_ratio, i)
 
-        # # manually set target points
-        # handle_points = [(290, 400)]  # Example handle point: x, y: red
-        # target_points = [(200, 400)]  # Example target point x, y: blue
+        # manually set target points
+        handle_points = [(290, 400)]  # Example handle point: x, y: red
+        target_points = [(200, 400)]  # Example target point x, y: blue
 
-        # if latent_ is None:
-        #     # generate latent vector and image
-        #     latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
-        #         g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, 
-        #     )
-        # else:
-        #     # generate latent vector and image
-        #     latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
-        #         g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
-        #     )
+        if latent_ is None:
+            # generate latent vector and image
+            latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+                g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, 
+            )
+        else:
+            # generate latent vector and image
+            latent, noise, F, handle_points_tensor, target_points_tensor = generate_latent_and_image(
+                g_ema, handle_points, target_points, pca_reduce=False, W_layers=w_layers, latent_include=latent_
+            )
 
-        # # run dragGAN optimization with PCA
-        # optimization_history, final_image = run_draggan_optimization(
-        #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=writer, lr=lr,
-        # )
+        if mode == 'PCA':
+            # run dragGAN optimization with PCA
+            optimization_history, final_image = run_draggan_optimization(
+                g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=True, W_layer=w_layers, writer=writer, lr=lr,
+            )
 
-        # # save final image and video
-        # save_results(optimization_history, final_image, label=f"pca_w_layers_{w_layers}_pca_{pca_components}_lr_{lr}")
+        
+            # save final image and video
+            save_results(optimization_history, final_image, label=f"pca_w_layers_{w_layers}_pca_{pca_components}_lr_{lr}")
 
+        else:
+            # run dragGAN optimization regular
+            optimization_history, final_image = run_draggan_optimization(
+                g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=False, W_layer=w_layers, writer=None, lr=lr,
+            )
 
-        # # run dragGAN optimization regular
-        # optimization_history, final_image = run_draggan_optimization(
-        #     g_ema, latent, noise, F, handle_points_tensor, target_points_tensor, target_points, max_iters=max_iters, pca_reduce=False, W_layer=w_layers, writer=None, lr=lr,
-        # )
-
-        # # save final image and video
-        # save_results(optimization_history, final_image, label="reg")
+            # save final image and video
+            save_results(optimization_history, final_image, label="reg_lr_{lr}")
 
         writer.close()
         i += 1
+
 
 def main3():
 
@@ -967,7 +979,8 @@ def main3():
     pca_samples = 10000
     pca_components = 256
 
-    chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
+    # chkpt_path = "afhqdog.pt" # set stylegan generator size=512x512
+    chkpt_path = "network-saved-000144.pt"
     # chkpt_path = "afhqwild.pt" # set stylegan generator size=512x512
     # chkpt_path = "stylegan2-ffhq-config-f.pt" # set stylegan generator size=1024x1024
 
@@ -975,7 +988,7 @@ def main3():
     g_ema = initialize_generator(W_layers=w_layers, n_samples=pca_samples, n_components=pca_components, pca_path=set_pca_path, chkpt_file=chkpt_path)
 
     # Assuming g_ema is your initialized generator
-    best_latents = search_and_save_latents(g_ema, num_searches=10, w_layers=w_layers, 
+    best_latents = search_and_save_latents(g_ema, num_searches=30, w_layers=w_layers, 
                                         eval_function=None,
                                         layer_component_strengths=None)
     
@@ -1065,7 +1078,7 @@ def extract_images_from_event_files(logdir):
     return image_data
 
 
-def plot_images(image_data, grid_size=(4, 4), figsize=(8, 6)):
+def plot_images(image_data, start_image=None, grid_size=(4, 4), figsize=(6, 10)):
     """
     Plot images in a grid format.
 
@@ -1076,18 +1089,30 @@ def plot_images(image_data, grid_size=(4, 4), figsize=(8, 6)):
     """
     all_images = []
     all_tags = []
+    metrics_images = []
     points = [(200, 400), (290, 400)]  # Example target point x, y: blue
     color_target=([0, 0, 255], [255, 0, 0])
     size=5
 
-    # left_labels = ["0.1", "0.05", "0.002"]
-    # top_labels = ["64", "128", "256", "512"]
+    top_labels = ["0.002", "0.05", "0.1"]
+    left_labels = ["Regular", "64", "128", "256", "512"]
     # top_labels = ["Baseline"]
 
+
+    image_data_sorted = sorted(image_data, key = lambda x: int(x.split('_')[-3]))
+
     # Collect the final image for each tag
-    for tag, images in image_data.items():
-        if tag[:11] == 'w_layers_12': 
+    # for tag, images in image_data.items():
+
+    for tag in image_data_sorted:
+        images = image_data[tag]
+        if 'seed_999_wlayers_3' in tag: 
+            if 'pca_32' in tag:
+                continue
             final_image = images[-1][1]  # Take the last logged image
+
+            metric = compare_images(start_image, final_image, tag)
+
             h, w = final_image.shape[:2]
             i = 0
             for x, y in points:
@@ -1097,52 +1122,169 @@ def plot_images(image_data, grid_size=(4, 4), figsize=(8, 6)):
 
             all_images.append(final_image)
             all_tags.append(tag)
+            metrics_images.append(metric)
 
     fig, axes = plt.subplots(grid_size[0], grid_size[1], figsize=figsize)
     axes = axes.flatten()
-    for ax, img, tag in zip(axes, all_images, all_tags):
+    for ax, img, tag, met in zip(axes, all_images, all_tags, metrics_images):
         ax.imshow(img / 255.0)  # Normalize to [0, 1] for display
         ax.axis('off')
-        ax.set_title(tag, fontsize=6)
+        # ax.set_title([met['MSE'].round(2), met['SSIM'].round(2)], fontsize=6)
     # Hide unused subplots
     for ax in axes[len(all_images):]:
         ax.axis('off')
     # plt.tight_layout()
 
-    # # Add top labels (for columns)
-    # if top_labels:
-    #     for col, label in enumerate(top_labels):
-    #         fig.text(
-    #             # 0.12 + (col * (1 / grid_size[1])),  # X position
-    #             # 1.0125,  # Y position (above the grid)
-    #             0.5 + (col * (1 / grid_size[1])),  # X position
-    #             1.0125,  # Y position (above the grid)
-    #             label,
-    #             ha='center',
-    #             va='center',
-    #             fontsize=12,
-    #             # weight='bold'
-    #         )
+    # Add top labels (for columns)
+    if top_labels:
+        for col, label in enumerate(top_labels):
+            fig.text(
+                0.15 + (col * (1 / grid_size[1])),  # X position
+                1.0125,  # Y position (above the grid)
+                # 0.5 + (col * (1 / grid_size[1])),  # X position
+                # 1.0125,  # Y position (above the grid)
+                label,
+                ha='center',
+                va='center',
+                fontsize=12,
+                # weight='bold'
+            )
 
-    # # Add left labels (for rows)
-    # if left_labels:
-    #     for row, label in enumerate(left_labels):
-    #         fig.text(
-    #             # -0.015,  # X position (left of the grid)
-    #             # 0.85 - (row * (1 / grid_size[0])),  # Y position
-    #             0.36,  # X position (left of the grid)
-    #             0.85 - (row * (1 / grid_size[0])),  # Y position
-    #             label,
-    #             ha='center',
-    #             va='center',
-    #             fontsize=12,
-    #             # weight='bold',
-    #             rotation='vertical'
-    #         )
+    # Add left labels (for rows)
+    if left_labels:
+        for row, label in enumerate(left_labels):
+            fig.text(
+                -0.017,  # X position (left of the grid)
+                0.925 - (row * (1 / grid_size[0])),  # Y position
+                # 0.36,  # X position (left of the grid)
+                # 0.85 - (row * (1 / grid_size[0])),  # Y position
+                label,
+                ha='center',
+                va='center',
+                fontsize=12,
+                # weight='bold',
+                rotation='vertical'
+            )
 
     plt.subplots_adjust(wspace=0.1, hspace=0.1)  # Reduce whitespace between images
     plt.tight_layout(pad=0)  # Further tighten layout with minimal padding
     plt.show()
+
+    return metrics_images
+
+
+
+import matplotlib.pyplot as plt
+import pandas as pd
+import numpy as np
+from matplotlib.colors import to_rgba
+
+def adjust_color_intensity(base_color, intensity):
+    """
+    Adjust the intensity of a base color by blending with white.
+    Args:
+        base_color (str): Base color name (e.g., 'green', 'red').
+        intensity (float): Intensity factor (0 to 1, where 1 is darkest and 0 is lightest).
+    Returns:
+        str: Adjusted color in RGBA format.
+    """
+    base_rgba = np.array(to_rgba(base_color))
+    white = np.array([1, 1, 1, 1])  # White color
+    return tuple(intensity * base_rgba + (1 - intensity) * white)
+
+
+def plot_tags_with_std(dataframe, smoothing_alpha=0.99):
+    # Define PCA base colors
+    pca_colors = {
+        64: 'green',
+        128: 'blue',
+        256: 'red',
+        512: 'purple'
+    }
+    
+    # Define learning rate intensity levels
+    learning_rate_intensity = {
+        0.002: 1.0,  # Lighter shade
+        0.05: 0.7,   # Medium shade
+        0.1: 0.4     # Darker shade
+    }
+    
+    # Plot each tag with all group tags overlaid
+    tags = dataframe['tag'].unique()
+    for tag in tags:
+        print(tag)
+        # Filter data for the current tag
+        tag_data = dataframe[dataframe['tag'] == tag]
+        group_tags = tag_data['group_tag'].unique()
+
+        plt.figure(figsize=(8, 6))
+
+        for group_tag in group_tags:
+            if ('wlayers_12' not in group_tag):
+                continue 
+            # Determine the color based on rules
+            color = None
+            if 'reg' in group_tag:  # Rule 1: Black for 'reg'
+                color = 'black'
+                for lr, intensity in learning_rate_intensity.items():
+                    if f'lr_{lr}' in group_tag:
+                        color = adjust_color_intensity(color, intensity)
+                        break
+            elif 'pca' in group_tag:  # Rule 2: Combine PCA and learning rate
+                for pca, base_color in pca_colors.items():
+                    if f'pca_{pca}' in group_tag:
+                        # Find the learning rate for this tag
+                        for lr, intensity in learning_rate_intensity.items():
+                            if f'lr_{lr}' in group_tag:
+                                color = adjust_color_intensity(base_color, intensity)
+                                break
+                        break
+
+            # Skip if no color assigned (does not match any rule)
+            if color is None:
+                continue
+
+            # Filter data for the current group tag
+            group_tag_data = tag_data[tag_data['group_tag'] == group_tag].copy()
+
+            # Apply smoothing for mean values
+            group_tag_data['smoothed_mean'] = group_tag_data['mean_value'].ewm(alpha=(1 - smoothing_alpha)).mean()
+            group_tag_data['smoothed_std'] = group_tag_data['std_value'].ewm(alpha=(1 - smoothing_alpha)).mean()
+            
+            # Plot smoothed values
+            plt.plot(group_tag_data['step'], group_tag_data['smoothed_mean'], label=f'{group_tag}', color=color, linewidth=2)
+
+            # Add standard deviation as a shaded area
+            plt.fill_between(
+                group_tag_data['step'],
+                group_tag_data['smoothed_mean'] - group_tag_data['smoothed_std'],
+                group_tag_data['smoothed_mean'] + group_tag_data['smoothed_std'],
+                color=color, alpha=0.1
+            )
+
+        # Customize plot labels and limits
+        plt.xlabel('Steps')
+        plt.ylabel('Value')
+        # Set specific y-limits for certain tags
+        if tag == 'Optimization Time':
+            plt.ylim([0.045, 0.050])
+        elif tag == 'pca_to_latent Time':
+            plt.ylim([0.0003, 0.00055])
+        elif tag == 'Point Tracking Time':
+            plt.ylim([0.43, 0.48])
+        elif tag == 'backprop Time':
+            plt.ylim([0.009, 0.011])
+        elif tag == 'step Time':
+            plt.ylim([0.01, 0.012])
+        elif tag == 'Loss':
+            plt.ylim([0.015, 0.05])
+        elif tag == 'Gradient Magnitude':
+            plt.ylim([0, 0.8])
+
+        # plt.legend(fontsize=8, loc='best')
+        plt.legend(fontsize=10, loc='upper left', bbox_to_anchor=(1.05, 1))
+        plt.tight_layout()
+        plt.show()
 
 
 def plot_tags_combined(dataframe, selected_tests=None, smoothing_alpha=0.1):
@@ -1150,39 +1292,233 @@ def plot_tags_combined(dataframe, selected_tests=None, smoothing_alpha=0.1):
     if selected_tests is not None:
         dataframe = dataframe[dataframe['test_tag'].isin(selected_tests)]
     
-    # Get unique tags
-    tags = dataframe['tag'].unique()
-
+    # Define PCA base colors
+    pca_colors = {
+        64: 'green',
+        128: 'blue',
+        256: 'red',
+        512: 'purple'
+    }
+    
+    # Define learning rate intensity levels
+    learning_rate_intensity = {
+        0.002: 1.0,  # Lighter shade
+        0.05: 0.7,   # Medium shade
+        0.1: 0.4     # Darker shade
+    }
+    
     # Plot each tag with all test tags overlaid
+    tags = dataframe['tag'].unique()
     for tag in tags:
+        print(tag)
         # Filter data for the current tag
         tag_data = dataframe[dataframe['tag'] == tag]
-        
-        # Get unique tag_test_unique values for this tag
         test_tags = tag_data['test_tag'].unique()
 
-        plt.figure(figsize=(10, 6))
-        color_cycle = itertools.cycle(plt.rcParams['axes.prop_cycle'].by_key()['color'])
+        plt.figure(figsize=(6, 6))
         for test_tag in test_tags:
-            # Get the next color from the cycle
-            color = next(color_cycle)
-            
-            # Filter data for the current tag_test_unique
-            test_tag_data = tag_data[tag_data['test_tag'] == test_tag]
-            test_tag_data = test_tag_data.copy()  # Avoid SettingWithCopyWarning
+            if ('seed_42' not in test_tag) or ('wlayers_3' not in test_tag):
+                continue):
+                continue 
 
-            # test_tag_data['smoothed_value'] = smooth_values(test_tag_data['value'], alpha=smoothing_alpha)
-            test_tag_data['smoothed_value'] =  test_tag_data['value'].ewm(alpha=(1 - smoothing_alpha)).mean()
+            # Determine the color based on rules
+            color = None
+            if 'reg' in test_tag:  # Rule 1: Black for 'reg'
+                color = 'black'
+                for lr, intensity in learning_rate_intensity.items():
+                    if f'lr_{lr}' in test_tag:
+                        color = adjust_color_intensity(color, intensity)
+                        break
+            elif 'pca' in test_tag:  # Rule 2: Combine PCA and learning rate
+                for pca, base_color in pca_colors.items():
+                    if f'pca_{pca}' in test_tag:
+                        # Find the learning rate for this tag
+                        for lr, intensity in learning_rate_intensity.items():
+                            if f'lr_{lr}' in test_tag:
+                                color = adjust_color_intensity(base_color, intensity)
+                                break
+                        break
+
+            # Skip if no color assigned (does not match any rule)
+            if color is None:
+                continue
+
+            # Filter data for the current test tag
+            test_tag_data = tag_data[tag_data['test_tag'] == test_tag].copy()
+
+            # Apply smoothing
+            test_tag_data['smoothed_value'] = test_tag_data['value'].ewm(alpha=(1 - smoothing_alpha)).mean()
             
-            # Plot smoothed and raw values with matching colors
+            # Plot smoothed and raw values
             plt.plot(test_tag_data['step'], test_tag_data['smoothed_value'], label=f'Smoothed {test_tag}', color=color, linewidth=2)
-            plt.plot(test_tag_data['step'], test_tag_data['value'], linestyle='dashed', alpha=0.5, color=color, label=f'Raw {test_tag}')
+            # plt.plot(test_tag_data['step'], test_tag_data['value'], linestyle='dashed', alpha=0.15, color=color, label=f'Raw {test_tag}')
         
+        # plt.xlabel('Steps')
+        # plt.ylabel('Value')
+        # plt.title(f'Steps vs Value for {tag}')
+        # # plt.legend(fontsize=8, loc='best')
+        # plt.tight_layout()
+
         plt.xlabel('Steps')
         plt.ylabel('Value')
-        plt.title(f'Steps vs Value for {tag}')
-        plt.legend()
+        # plt.title(f'Steps vs Value for {tag}')
+        # plt.legend()
+        if tag == 'Optimization Time':
+            plt.ylim([0.046, 0.048])
+        elif (tag == 'pca_to_latent Time'):
+            plt.ylim([0.0003, 0.00055])
+        elif (tag == 'Point Tracking Time'):
+            plt.ylim([0.43, 0.48])
+        elif tag == 'backprop Time':
+            plt.ylim([0.009,0.011])
+        elif tag == 'step Time':
+            plt.ylim([0.01, 0.012])
+        elif tag == 'Loss':
+            plt.ylim([0.015,0.05])
+        elif tag == 'Gradient Magnitude':
+            plt.ylim([0,0.8])
+
+
+        # Move legend outside the box
+        plt.legend(fontsize=6, loc='upper left', bbox_to_anchor=(1.05, 1))
+        plt.tight_layout()
+        plt.subplots_adjust(right=0.8)  # Adjust space for the legend
         plt.show()
+
+
+
+
+def compare_images(image1, image2, tag):
+    """
+    Compare two images using MSE and SSIM metrics.
+
+    Parameters:
+        image1_path (str): Path to the first image.
+        image2_path (str): Path to the second image.
+
+    Returns:
+        dict: A dictionary containing MSE and SSIM values.
+    """
+    # Load the images
+    if image1 is None:
+        return []
+
+    # Check if dimensions match
+    if image1.shape != image2.shape:
+        raise ValueError("Images must have the same dimensions for comparison.")
+
+    # Compute MSE
+    mse_value = mean_squared_error(image1, image2)
+
+    # Compute SSIM
+    ssim_value, _ = structural_similarity(image1, image2, channel_axis=2, full=True)
+
+    return {
+        "tag": tag,
+        "MSE": mse_value,
+        "SSIM": ssim_value
+    }
+
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+def plot_grid(dataframe, tags, layers, metrics, smoothing_alpha=0.99):
+    # Create a figure with subplots: rows = layers, cols = metrics
+    fig, axes = plt.subplots(len(layers), len(metrics), figsize=(15, 10), sharex=True, sharey=False)
+    fig.subplots_adjust(hspace=0.2, wspace=0.2)
+
+    # Define colors and other formatting details
+    pca_colors = {
+        64: 'green',
+        128: 'blue',
+        256: 'red',
+        512: 'purple'
+    }
+    learning_rate_intensity = {
+        0.002: 1.0,
+        0.05: 0.6,
+        0.1: 0.2
+    }
+
+    # Add column names as top labels
+    for col_idx, metric in enumerate(metrics):
+        axes[0, col_idx].set_title(metric, fontsize=12)  # Top titles
+
+    for row_idx, layer in enumerate(layers):
+        for col_idx, metric in enumerate(metrics):
+            ax = axes[row_idx, col_idx]
+
+            # Filter data for the current layer and metric
+            data = dataframe[(dataframe['group_tag'].str.contains(layer)) & (dataframe['tag'] == metric)]
+
+            # Loop through unique group tags and plot
+            for group_tag in data['group_tag'].unique():
+                if 'pca_32' in group_tag:
+                    continue
+
+                group_data = data[data['group_tag'] == group_tag].copy()
+
+                # Smooth the data
+                group_data['smoothed_mean'] = group_data['mean_value'].ewm(alpha=(1 - smoothing_alpha)).mean()
+                group_data['smoothed_std'] = group_data['std_value'].ewm(alpha=(1 - smoothing_alpha)).mean()
+                
+                # Assign colors based on rules
+                color = 'black'
+
+                print(group_tag)
+                # Determine the color based on rules
+                color = None
+                if 'reg' in group_tag:  # Rule 1: Black for 'reg'
+                    color = 'black'
+                    for lr, intensity in learning_rate_intensity.items():
+                        if f'lr_{lr}' in group_tag:
+                            color = adjust_color_intensity(color, intensity)
+                            break
+                elif 'PCA' in group_tag:  # Rule 2: Combine PCA and learning rate
+                    for pca, base_color in pca_colors.items():
+                        if f'pca_{pca}' in group_tag:
+                            # Find the learning rate for this tag
+                            for lr, intensity in learning_rate_intensity.items():
+                                if f'lr_{lr}' in group_tag:
+                                    color = adjust_color_intensity(base_color, intensity)
+                                    break
+                            
+
+                # Plot smoothed mean
+                print(color)
+                ax.plot(group_data['step'].iloc[1:], group_data['smoothed_mean'].iloc[1:], label=group_tag, color=color, linewidth=2)
+                
+                # Plot standard deviation as shaded area
+                ax.fill_between(
+                    group_data['step'].iloc[1:],
+                    group_data['smoothed_mean'].iloc[1:] - group_data['smoothed_std'].iloc[1:],
+                    group_data['smoothed_mean'].iloc[1:] + group_data['smoothed_std'].iloc[1:],
+                    color=color, alpha=0.05
+                )
+            
+            # Customize subplot
+            if col_idx == 0:  # Add layer titles on the left of each row
+                ax.set_ylabel(f"Layer {layer[7:]}", fontsize=12)
+            # ax.set_title(f"{metric} ({layer})", fontsize=10)
+            ax.set_xlabel("Steps")
+            # ax.set_ylabel("Value")
+            if row_idx == 0 and col_idx == len(metrics) - 1:
+                ax.legend(fontsize=10, loc='best', bbox_to_anchor=(1.05, 1))
+
+            if metric == 'Optimization Time':
+                ax.set_ylim([0.045, 0.050])
+            elif (metric == 'Point Tracking Time'):
+                ax.set_ylim([0.42, 0.49])
+            elif metric == 'Loss':
+                ax.set_ylim([0.015,0.05])
+            elif metric == 'Gradient Magnitude':
+                ax.set_ylim([0, 0.7])
+
+    # Adjust layout and show plot
+    plt.tight_layout()
+    plt.show()
+
 
 
 if __name__ == "__main__":
@@ -1192,7 +1528,7 @@ if __name__ == "__main__":
     # pca manipulations - GANSpace
     # main1()
 
-    # # generator manipulations - dragGAN
+    # generator manipulations - dragGAN
     # best_latents = torch.load('./sample/best_latents_dogs.pt', weights_only=False)
     # main2(best_latents[2])     
 
@@ -1200,22 +1536,43 @@ if __name__ == "__main__":
     # best_latents = main3()
 
     # fav_dog_2 = best_latents[2]
+    # fav_dog_2 = to_image(fav_dog_2[2])
 
-    logdir = 'tensorboard_logs'
-    # dataframes = extract_data_from_event_files(logdir)
+    logdir = 'tensorboard_logs_pret'
+    dataframes = extract_data_from_event_files(logdir)
 
-    # tests_retain = [
-    #     'w_layers_6_pca_384_lr_0.1', 
-    #     'w_layers_12_pca_128_lr_0.1',
-    #     'w_layers_12_pca_512_lr_0.05',
-    #     ]
-    # plot_tags_combined(dataframes, selected_tests=tests_retain, smoothing_alpha=0.9999)
+    # # # data extraction
+    # # tests_retain = [
+    # #     'w_layers_3_pca_256_lr_0.1', 
+    # #     'w_layers_6_pca_256_lr_0.1',
+    # #     'w_layers_12_pca_256_lr_0.1',
+    # #     ]
+    # plot_tags_combined(dataframes, selected_tests=None, smoothing_alpha=0.99)
+
+    # Compute mean and standard deviation
+    # Extract a common identifier for grouping without the seed
+    df = dataframes.copy()
+    df['group_tag'] = df['test_tag'].str.replace(r'_seed_\d+', '', regex=True)
+
+    stats_df = df.groupby(['tag', 'step', 'group_tag']).agg(
+        mean_value=('value', 'mean'),
+        std_value=('value', 'std')
+    ).reset_index()
+
+    stats_df = stats_df.sort_values(by=['tag', 'group_tag']).reset_index(drop=True)
+    # plot_tags_with_std(dataframe=stats_df, smoothing_alpha=0.99)
 
     # Example usage
-    # logdir = "path/to/your/tensorboard/logs"  # Replace with your actual log directory
-    image_data = extract_images_from_event_files(logdir)
+    layers = ['layers_3', 'layers_6', 'layers_12']
+    metrics = ['Optimization Time', 'Point Tracking Time', 'Gradient Magnitude', 'Loss']
+    plot_grid(dataframe=stats_df, tags=dataframes['tag'].unique(), layers=layers, metrics=metrics)
 
-    if image_data:
-        plot_images(image_data, grid_size=(4, 4))  # Adjust grid size as needed
-    else:
-        print("No images found in the event files.")
+    # # Image extraction
+    # image_data = extract_images_from_event_files(logdir)
+
+    # if image_data:
+    #     metrics = plot_images(image_data, fav_dog_2, grid_size=(5, 3))  # Adjust grid size as needed
+    #     print(metrics)
+    # else:
+    #     print("No images found in the event files.")
+
